@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Nexus 6 (shamu) on LineageOS 18.1: official LineageOS sources. -->
+<manifest>
+  <remote name="muppets" fetch="https://github.com/TheMuppets" />
+
+  <project path="device/moto/shamu" name="LineageOS/android_device_moto_shamu" remote="github" revision="lineage-18.1" />
+  <project path="kernel/moto/shamu" name="LineageOS/android_kernel_moto_shamu" remote="github" revision="lineage-18.1" />
+  <project path="hardware/sony/timekeep" name="LineageOS/android_hardware_sony_timekeep" remote="github" revision="lineage-18.1" />
+
+  <!-- Proprietary blobs (whole Motorola tree; shamu lives in vendor/motorola/shamu). -->
+  <project path="vendor/motorola" name="proprietary_vendor_motorola" remote="muppets" revision="lineage-18.1" clone-depth="1" />
+</manifest>

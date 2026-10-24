@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Host entry point for building LineageOS for the Nexus 6 (shamu).
+# Runs each step inside the Docker build environment (docker/Dockerfile)
+# unless --no-docker is given. See README.md.
+
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+image="nexus6-lineage-build:latest"
+
+profile="${NEXUS6_PROFILE:-lineage-20.0}"
+workdir="${NEXUS6_WORKDIR:-${HOME}/nexus6-lineage}"
+jobs="${NEXUS6_JOBS:-$(nproc)}"
+use_docker=1
+
+usage() {
+    cat <<EOF
+Usage: ./nexus6 [options] <command>
+
+Commands:
+  check      Check the host has the disk, RAM and tools a build needs
+  image      Build the Docker build-environment image
+  sync       Download the LineageOS source tree + shamu device sources
+  blobs      Provide the proprietary vendor blobs
+  build      Build the flashable zip (written to <workdir>/artifacts/)
+  all        sync + blobs + build
+  shell      Open a shell in the build environment, in the source tree
+  profiles   List the available LineageOS versions
+
+Options:
+  -p, --profile NAME   LineageOS profile (default: ${profile}; see 'profiles')
+  -w, --workdir DIR    Sources, caches and output (default: ${workdir})
+  -j, --jobs N         Parallel jobs (default: ${jobs})
+      --no-docker      Run on this machine directly (deps must be installed)
+  -h, --help           Show this help
+
+Environment: NEXUS6_VARIANT (userdebug|user|eng), CCACHE_SIZE (50G),
+NEXUS6_FULL_HISTORY=1 (full git history instead of depth 1).
+EOF
+}
+
+die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+warn() { printf '\033[1;33mWARNING:\033[0m %s\n' "$*" >&2; }
+
+cmd=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -p|--profile) profile="$2"; shift 2 ;;
+        -w|--workdir) workdir="$2"; shift 2 ;;
+        -j|--jobs) jobs="$2"; shift 2 ;;
+        --no-docker) use_docker=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) die "unknown option $1" ;;
+        *) [[ -z "${cmd}" ]] || die "only one command at a time"; cmd="$1"; shift ;;
+    esac
+done
+[[ -n "${cmd}" ]] || { usage; exit 1; }
+
+list_profiles() {
+    local f name
+    for f in "${here}"/profiles/*.conf; do
+        name="$(basename "${f}" .conf)"
+        # shellcheck source=/dev/null
+        printf '  %-14s %s\n' "${name}" "$(source "${f}"; echo "${PROFILE_DESC}")"
+    done
+}
+
+[[ -f "${here}/profiles/${profile}.conf" || "${cmd}" == profiles ]] \
+    || die "unknown profile '${profile}'. Available:"$'\n'"$(list_profiles)"
+
+build_image() {
+    command -v docker >/dev/null || die "docker is not installed (or use --no-docker)"
+    docker build -t "${image}" "${here}/docker"
+}
+
+# Run one of scripts/*.sh in the build environment.
+run_step() {
+    local script="$1"
+    mkdir -p "${workdir}"
+    workdir="$(cd "${workdir}" && pwd)"
+    local env=(
+        NEXUS6_PROFILE="${profile}"
+        NEXUS6_JOBS="${jobs}"
+        NEXUS6_VARIANT="${NEXUS6_VARIANT:-userdebug}"
+        NEXUS6_FULL_HISTORY="${NEXUS6_FULL_HISTORY:-0}"
+        CCACHE_SIZE="${CCACHE_SIZE:-50G}"
+    )
+
+    if [[ "${use_docker}" == 0 ]]; then
+        env "${env[@]}" NEXUS6_WORKDIR="${workdir}" "${here}/scripts/${script}"
+        return
+    fi
+
+    command -v docker >/dev/null || die "docker is not installed (or use --no-docker)"
+    docker image inspect "${image}" >/dev/null 2>&1 || build_image
+
+    local args=(--rm -i -e NEXUS6_UID="$(id -u)" -e NEXUS6_GID="$(id -g)"
+        -v "${here}:/opt/nexus6:ro" -v "${workdir}:/work")
+    [[ -t 0 && -t 1 ]] && args+=(-t)
+    local e
+    for e in "${env[@]}"; do args+=(-e "${e}"); done
+    for e in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+        [[ -n "${!e:-}" ]] && args+=(-e "${e}")
+    done
+
+    if [[ "${script}" == shell ]]; then
+        local branch
+        # shellcheck source=/dev/null
+        branch="$(source "${here}/profiles/${profile}.conf"; echo "${LINEAGE_BRANCH}")"
+        mkdir -p "${workdir}/src/${branch}"
+        docker run "${args[@]}" -w "/work/src/${branch}" "${image}" bash
+    else
+        docker run "${args[@]}" "${image}" "/opt/nexus6/scripts/${script}"
+    fi
+}
+
+check_host() {
+    local ok=1 free_gb mem_gb
+    mkdir -p "${workdir}"
+    free_gb=$(( $(df -Pk "${workdir}" | awk 'NR==2 {print $4}') / 1024 / 1024 ))
+    mem_gb=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
+    echo "Work directory: ${workdir} (${free_gb} GB free)"
+    echo "Memory:         ${mem_gb} GB RAM"
+    echo "CPU threads:    $(nproc)"
+    if (( free_gb < 300 )); then warn "a source tree plus build output needs ~300 GB free"; ok=0; fi
+    if (( mem_gb < 16 )); then warn "16 GB RAM is the practical minimum (32 GB+ recommended); add swap"; ok=0; fi
+    if [[ "${use_docker}" == 1 ]]; then
+        if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+            echo "Docker:         OK"
+        else
+            warn "docker is missing or not usable by this user"; ok=0
+        fi
+    fi
+    if (( ok )); then echo "Host looks ready."; fi
+}
+
+case "${cmd}" in
+    check)    check_host ;;
+    image)    build_image ;;
+    profiles) list_profiles ;;
+    sync)     run_step sync.sh ;;
+    blobs)    run_step blobs.sh ;;
+    build)    run_step build.sh ;;
+    all)      run_step sync.sh && run_step blobs.sh && run_step build.sh ;;
+    shell)    run_step shell ;;
+    *)        die "unknown command '${cmd}' (see --help)" ;;
+esac

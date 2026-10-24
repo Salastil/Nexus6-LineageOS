@@ -1,0 +1,4 @@
+# Build work directories, if someone points -w inside the checkout
+/work/
+/nexus6-lineage/
+*.part

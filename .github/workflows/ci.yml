@@ -1,0 +1,62 @@
+# Checks the build environment itself. A full ROM build needs ~300 GB of
+# disk and hours of CPU, which GitHub-hosted runners don't have; run that
+# with ./nexus6 on a build machine.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck nexus6 docker/entrypoint.sh scripts/*.sh
+      - name: manifests are well-formed
+        run: |
+          sudo apt-get install -y --no-install-recommends libxml2-utils
+          for f in manifests/*.xml; do xmllint --noout "$f"; done
+      - name: every profile points at an existing manifest
+        run: |
+          for p in profiles/*.conf; do
+            ( source "$p"; test -f "manifests/${LOCAL_MANIFEST}" ) || { echo "bad profile $p"; exit 1; }
+          done
+
+  docker-image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build -t nexus6-lineage-build:ci docker
+      - name: tools present, user switching works
+        run: |
+          docker run --rm -e NEXUS6_UID=1001 -e NEXUS6_GID=1001 nexus6-lineage-build:ci bash -c '
+            set -e
+            test "$(id -u)" = 1001
+            ssh -V
+            for t in repo git git-lfs ccache simg2img debugfs unzip patchelf python3 xmllint; do
+              command -v "$t" >/dev/null || { echo "missing $t"; exit 1; }
+            done'
+
+  manifests-resolve:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        profile: [lineage-18.1, lineage-20.0, lineage-23.2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: repo init + local manifest merge (no sync)
+        run: |
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+          git config --global user.email ci@localhost
+          git config --global user.name ci
+          source "profiles/${{ matrix.profile }}.conf"
+          mkdir -p /tmp/tree && cd /tmp/tree
+          repo init -u https://github.com/LineageOS/android.git -b "${LINEAGE_BRANCH}" --depth=1 </dev/null
+          mkdir -p .repo/local_manifests
+          cp "${GITHUB_WORKSPACE}/manifests/${LOCAL_MANIFEST}" .repo/local_manifests/
+          repo manifest -o merged.xml
+          grep -E 'path="(device|kernel)/moto/shamu"' merged.xml
